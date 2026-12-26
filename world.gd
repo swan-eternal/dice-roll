@@ -155,6 +155,13 @@ var _win_label: Label
 ## True while the player is dragging a die out of the strip. The round must
 ## not resolve mid-drag.
 var _drag_in_progress: bool = false
+## The slingshot's power meter, shown while a die is being dragged. Fills
+## with the pull. Lives just above the inventory strip.
+var _power_meter: ProgressBar
+## The slingshot's aim arrow: a flat gold arrow on the table, drawn from the
+## dragged die along the launch direction. The meter says how hard; the
+## arrow says where.
+var _aim_arrow: MeshInstance3D
 
 # --- Audio --------------------------------------------------------------------
 # Three SFX triggers, each with its own AudioStreamPlayer (so e.g. an impact
@@ -192,6 +199,7 @@ func _ready() -> void:
 	_fx = get_node_or_null("ArenaFX")
 	_build_audio()
 	_build_hud()
+	_build_aim_arrow()
 	_update_hud()
 	# Note: no auto-spawn — arena starts empty. Dice enter the arena only
 	# through inventory slot clicks.
@@ -387,7 +395,7 @@ func _build_hud() -> void:
 	controls_vbox.add_theme_constant_override("separation", 1)
 	controls_panel.add_child(controls_vbox)
 	for line in [
-		"drag a die to throw it · click a die to re-throw",
+		"drag a die back, release to launch — a longer pull throws harder",
 		"right-click cancels · re-throws are shared",
 		"the round ends by itself: hit the target to win",
 	]:
@@ -529,6 +537,29 @@ func _build_hud() -> void:
 	_win_label.modulate.a = 0.0  # hidden until win
 	win_container.add_child(_win_label)
 
+	# --- Power meter (above the inventory strip) -------------------------------
+	#
+	# The slingshot's charge, as a bar. It appears only while a die is being
+	# dragged and fills with the pull — gold, like everything that means
+	# "throw". The aim arrow in the 3D scene carries the direction; this
+	# carries the power.
+	_power_meter = ProgressBar.new()
+	_power_meter.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
+	# Dead-center horizontally, just above the inventory strip — in the
+	# player's eye line while they are pulling.
+	_power_meter.offset_left = -150.0
+	_power_meter.offset_right = 150.0
+	_power_meter.offset_top = -172.0
+	_power_meter.offset_bottom = -158.0
+	_power_meter.min_value = 0.0
+	_power_meter.max_value = 1.0
+	_power_meter.value = 0.0
+	_power_meter.show_percentage = false
+	_power_meter.visible = false
+	_power_meter.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_style_score_bar(_power_meter)
+	hud_layer.add_child(_power_meter)
+
 
 # Helper: create a styled PanelContainer anchored to the given preset.
 # `margin` is read as (horizontal_offset, top_offset) — applied to offset_left
@@ -641,6 +672,10 @@ func _spawn_die_for_inventory(slot_index: int) -> RigidBody3D:
 	die.inventory_drag_canceled.connect(
 		_on_inventory_drag_canceled.bind(die)
 	)
+	# The slingshot read: every frame the drag reports its charge and
+	# direction (power meter + aim arrow), and when it ends both hide.
+	die.drag_updated.connect(_on_die_drag_updated.bind(die))
+	die.drag_ended.connect(_on_die_drag_ended)
 	# Slot is now considered "used" — refund happens via the cancel signal.
 	_inventory_available[slot_index] = false
 	_update_slot_ui(slot_index)
@@ -661,6 +696,78 @@ func _on_inventory_drag_canceled(slot_index: int, die: RigidBody3D) -> void:
 		die.queue_free()
 	_inventory_available[slot_index] = true
 	_update_slot_ui(slot_index)
+
+
+# --- The slingshot HUD ---------------------------------------------------------
+
+# Build the aim arrow: a flat gold arrow on the table that points where the
+# dragged die will fly. One unit long along -Z (the direction look_at()
+# aims), scaled per frame with the charge. Visual only — no collision, no
+# input, and it hides itself whenever no drag is in flight.
+func _build_aim_arrow() -> void:
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(UITheme.GOLD.r, UITheme.GOLD.g, UITheme.GOLD.b, 0.85)
+	mat.emission_enabled = true
+	mat.emission = UITheme.GOLD
+	mat.emission_energy_multiplier = 1.2
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	st.set_material(mat)
+	# The shaft: a thin quad running from the origin along -Z.
+	st.add_vertex(Vector3(-0.15, 0, 0))
+	st.add_vertex(Vector3(0.15, 0, 0))
+	st.add_vertex(Vector3(0.15, 0, -0.65))
+	st.add_vertex(Vector3(-0.15, 0, 0))
+	st.add_vertex(Vector3(0.15, 0, -0.65))
+	st.add_vertex(Vector3(-0.15, 0, -0.65))
+	# The head: a wider triangle that ends the arrow.
+	st.add_vertex(Vector3(-0.34, 0, -0.65))
+	st.add_vertex(Vector3(0.34, 0, -0.65))
+	st.add_vertex(Vector3(0, 0, -1.0))
+
+	_aim_arrow = MeshInstance3D.new()
+	_aim_arrow.mesh = st.commit()
+	# It floats just above the felt — over the cloth, under the dice.
+	add_child(_aim_arrow)
+	_aim_arrow.visible = false
+
+
+# The die reports its drag every frame: charge the meter, aim the arrow.
+# Connected with bind(die) so the handler always knows which die is talking
+# (the die is the LAST argument — Godot appends bound args after the
+# signal's own).
+func _on_die_drag_updated(power: float, launch_dir: Vector3, die: RigidBody3D) -> void:
+	if _power_meter == null:
+		return
+	_power_meter.visible = true
+	_power_meter.value = power
+	if _aim_arrow == null:
+		return
+	var dir := Vector3(launch_dir.x, 0.0, launch_dir.z)
+	if dir.length() < 0.01:
+		# No pull yet — nothing to aim.
+		_aim_arrow.visible = false
+		return
+	_aim_arrow.visible = true
+	var origin := Vector3(die.global_position.x, 0.12, die.global_position.z)
+	_aim_arrow.global_position = origin
+	_aim_arrow.look_at(origin + dir.normalized(), Vector3.UP)
+	# The arrow grows with the charge, so a bigger throw reads as a bigger
+	# arrow. Width stays constant so the head never swallows the shaft.
+	_aim_arrow.scale = Vector3(1.6, 1.0, 2.0 + power * 6.0)
+
+
+# The drag is over, one way or another — launch, drop or cancel. Hide both
+# halves of the slingshot read.
+func _on_die_drag_ended() -> void:
+	if _power_meter:
+		_power_meter.visible = false
+	if _aim_arrow:
+		_aim_arrow.visible = false
 
 
 # Update a single slot's appearance to match its availability. Filled slots

@@ -20,35 +20,44 @@ const DiceStats = preload("res://dice_stats.gd")
 
 # Y-plane the die floats along while you drag it. Camera looks down on it.
 @export var drag_height: float = 5.0
-# How strongly drag motion translates into toss impulse. Scales BOTH linear
-# and angular response (since angular comes from off-center impulse, not random).
-@export var toss_strength: float = 1.0
-# Below this drag-end speed (cursor units/sec), treat the release as "drop in
-# place" — apply a minimum impulse so the die still tumbles from the residual
-# pressure of a hand releasing it, instead of dropping flat onto the same face
-# it was picked up on.
-@export var min_release_speed: float = 50.0
-# Magnitude of the downward impulse used when the release is below
-# `min_release_speed`. Combined with `grab_offset` via apply_impulse, this
-# produces torque proportional to where you grabbed — a top-corner grab
-# flips the die around a horizontal axis onto a new face.
+
+# --- Slingshot throw ----------------------------------------------------------
+#
+# The throw is a SLINGSHOT, not a flick: you drag the die BACK and release
+# to launch it the opposite way. The launch direction is the reverse of the
+# pull vector, and the speed comes from how FAR you pulled, not how fast
+# the cursor moved at the release — so the power meter can be honest: half
+# a pull is half a throw, always.
+@export_group("Slingshot throw")
+# Pull distance (drag-plane units) that reaches 100% power.
+@export var pull_max: float = 6.0
+# Below this pull length the release is a "drop in place" — the die falls
+# off the drag plane with a small tumble rather than launching.
+@export var min_pull: float = 0.75
+# Launch speed at the first bit of pull, and at a full pull.
+@export var launch_min_speed: float = 10.0
+@export var launch_max_speed: float = 34.0
+# Upward velocity added to every launch, so the die pops off the drag plane
+# and gets air time to tumble.
+@export var launch_lift: float = 3.0
+# End-over-end tumble rate at minimum and full pull. Spin scales with power
+# so a hard throw visibly tumbles harder.
+@export var launch_spin_min: float = 6.0
+@export var launch_spin_max: float = 16.0
+# Magnitude of the downward impulse used when the release is a drop in
+# place. Combined with `grab_offset` via apply_impulse, this produces torque
+# proportional to where you grabbed — a top-corner grab flips the die around
+# a horizontal axis onto a new face.
 @export var min_release_force: float = 5.0
 
-# --- Inventory throw feel ----------------------------------------------------
-# Inventory-spawned dice have _grab_offset = Vector3.ZERO (the cursor can't
-# "grab off-axis" from a 2D slot button), so apply_impulse gives them zero
-# torque and they just slide straight down. Instead, we set linear + angular
-# velocity directly on release:
-#   - inventory_lift: upward velocity bump (units/sec) so the die pops off
-#     the drag plane and has air time to tumble.
-#   - inventory_spin_scale: multiplier from drag_speed to angular velocity
-#     (rad/sec). Spin axis is perpendicular to drag in the XZ plane — the
-#     natural end-over-end tumble axis for a horizontal throw.
-#   - inventory_spin_cap: angular velocity ceiling so accidental mouse-snap
-#     throws don't spin the die into orbit.
-@export_group("Inventory throw feel")
+# --- Inventory drop-in-place feel ---------------------------------------------
+# A tap on a slot (no real pull) still spawns the die and drops it: lift
+# gives it air time, the capped spin gives it a tumble. A tap has no pull
+# to source variation from, so the drop injects a little randomness across
+# axis / spin / lift — otherwise consecutive taps land on the same face
+# every time. Tight ranges so the drop still feels physical.
+@export_group("Inventory drop-in-place feel")
 @export var inventory_lift: float = 4.0
-@export var inventory_spin_scale: float = 0.3
 @export var inventory_spin_cap: float = 18.0
 
 # --- Face values --------------------------------------------------------------
@@ -71,8 +80,10 @@ var start_pos
 var roll_strength = 30
 
 var _dragging: bool = false
-var _drag_velocity: Vector3 = Vector3.ZERO
-var _prev_grab_pos: Vector3 = Vector3.ZERO
+## Where the die was when the drag began, XZ only. The PULL is measured from
+## here: the die's current plane position minus this anchor. The launch is
+## the pull reversed, with speed from the pull's length.
+var _drag_anchor: Vector3 = Vector3.ZERO
 # 3D world-space offset from die center to the player's "grab point" —
 # captured at the moment of grab. Used as the torque arm on release so the
 # spin comes from real off-center impulse physics. Y component matters:
@@ -147,6 +158,14 @@ signal roll_finished(score: int, faces: Array[int], notes: Array[String])
 # Fired when an inventory-origin drag is canceled (right-click). The world
 # handler frees this die and refunds the slot.
 signal inventory_drag_canceled(slot_index: int)
+# Fired every frame while a slingshot drag is in flight: `power` is the
+# charge (0..1) and `launch_dir` the XZ direction the die will fly on
+# release. The world's HUD shows the power meter and aims the arrow from
+# this.
+signal drag_updated(power: float, launch_dir: Vector3)
+# Fired when the drag is over — launched, dropped or canceled. The HUD hides
+# the power meter and the aim arrow on this.
+signal drag_ended
 
 # --- Lifecycle ----------------------------------------------------------------
 
@@ -399,8 +418,9 @@ func _reset_chain() -> void:
 #
 # Inventory throws use _grab_offset = Vector3.ZERO because there's no way to
 # "grab off-center" from a 2D slot — the cursor already spawned the die at
-# its center. Pure linear impulse on release, no torque from offset. Tumbling
-# comes from the impact with the floor when the die falls from drag_height.
+# its center. The throw itself is the same slingshot as an arena grab: pull
+# back from the spawn point, release to launch. A tap with no pull drops the
+# die in place (see _drop_inventory).
 func start_inventory_drag(screen_pos: Vector2, slot_index: int) -> void:
 	_inventory_slot_index = slot_index
 	_pre_drag_transform = global_transform
@@ -408,8 +428,6 @@ func start_inventory_drag(screen_pos: Vector2, slot_index: int) -> void:
 
 	var mouse_world: Vector3 = _screen_to_drag_plane(screen_pos)
 	_dragging = true
-	_drag_velocity = Vector3.ZERO
-	_prev_grab_pos = mouse_world
 	linear_velocity = Vector3.ZERO
 	angular_velocity = Vector3.ZERO
 	freeze = true
@@ -427,6 +445,9 @@ func start_inventory_drag(screen_pos: Vector2, slot_index: int) -> void:
 		drag_height,
 		clamped.z - _grab_offset.z
 	)
+	# The pull is measured from where the die actually appears (after the
+	# arena clamp), so a spawn under a HUD panel still reads as "no pull".
+	_drag_anchor = Vector3(global_position.x, 0.0, global_position.z)
 
 
 func _start_drag(screen_pos: Vector2, hit_world_pos: Vector3):
@@ -455,11 +476,12 @@ func _start_drag(screen_pos: Vector2, hit_world_pos: Vector3):
 
 	var mouse_world: Vector3 = _screen_to_drag_plane(screen_pos)
 	_dragging = true
-	_drag_velocity = Vector3.ZERO
-	_prev_grab_pos = mouse_world
 	linear_velocity = Vector3.ZERO
 	angular_velocity = Vector3.ZERO
 	freeze = true
+	# The pull is measured from where the die is sitting when grabbed — pull
+	# BACK from the rest position, release to launch the other way.
+	_drag_anchor = Vector3(global_position.x, 0.0, global_position.z)
 	# Snap die up to drag plane, trailing the cursor by the XZ component
 	# of the grab offset (Y is overridden so the die floats at drag_height).
 	global_position = Vector3(
@@ -473,22 +495,25 @@ func _end_drag():
 	if not _dragging:
 		return
 	var was_inventory := _inventory_slot_index >= 0
+	# Read the pull BEFORE the drag state comes down — _current_pull() only
+	# answers while _dragging is true.
+	var pull := _current_pull()
 	_dragging = false
 	_inventory_slot_index = -1  # drag is over; right-click is no-op from here on
 	# The throw happened, so the retry it was holding is spent for good.
 	_holding_retry = false
-	var impulse: Vector3
-	if _drag_velocity.length() >= min_release_speed:
-		impulse = _drag_velocity * toss_strength
-	else:
-		impulse = Vector3.DOWN * min_release_force
-	if was_inventory:
-		# Inventory throws use a dedicated path that synthesizes lift + tumble
-		# directly. See _toss_inventory for why a regular apply_impulse doesn't
-		# work for them (and why both feel "physical" without any randomness).
-		_toss_inventory(_drag_velocity)
-	else:
-		_toss(impulse)
+	# The HUD hides the power meter and the aim arrow on this, whatever the
+	# release turns out to be.
+	drag_ended.emit()
+	if pull.length() < min_pull:
+		# Barely any pull: a drop in place. The die falls off the drag plane
+		# with a small tumble — the residual pressure of a hand letting go.
+		if was_inventory:
+			_drop_inventory()
+		else:
+			_drop_arena()
+		return
+	_launch(pull)
 
 
 # Right-click handler. ONLY meaningful during a drag — once the left mouse
@@ -512,7 +537,7 @@ func _cancel_drag():
 	var slot_index: int = _inventory_slot_index
 	_inventory_slot_index = -1
 	_dragging = false
-	_drag_velocity = Vector3.ZERO
+	drag_ended.emit()
 	linear_velocity = Vector3.ZERO
 	angular_velocity = Vector3.ZERO
 
@@ -538,7 +563,7 @@ func _cancel_drag():
 	global_transform = _pre_drag_transform
 
 
-func _update_drag(delta: float):
+func _update_drag(_delta: float):
 	var mouse_pos: Vector2 = get_viewport().get_mouse_position()
 	var grab_world: Vector3 = _screen_to_drag_plane(mouse_pos)
 	# Die center trails the cursor by the XZ component of the grab offset,
@@ -549,9 +574,16 @@ func _update_drag(delta: float):
 		drag_height,
 		grab_world.z - _grab_offset.z
 	)
-	if delta > 0:
-		_drag_velocity = (grab_world - _prev_grab_pos) / delta
-	_prev_grab_pos = grab_world
+	# Tell the HUD what the slingshot is doing: how charged it is and which
+	# way the die will fly. The pull is the die's displacement from its grab
+	# anchor, so the meter reads the throw the player can see happening.
+	var pull := Vector3(
+		die_pos.x - _drag_anchor.x,
+		0.0,
+		die_pos.z - _drag_anchor.z
+	)
+	var launch := compute_launch(pull, pull_max, launch_min_speed, launch_max_speed)
+	drag_updated.emit(launch["power"], launch["dir"])
 	# Kinematic move with collision: the die is `freeze = true` during drag,
 	# so setting `global_position` directly teleports past walls without any
 	# physics check — on release, gravity pushed the embedded die out the
@@ -618,74 +650,110 @@ func get_top_value() -> int:
 
 # --- Toss / Roll --------------------------------------------------------------
 
-# Apply impulse at the grab point (full 3D offset from die center) — pure physics.
-# Godot computes both linear AND angular momentum from the offset, so the
-# spin emerges naturally from r × F. Click above the center → pitch/roll
-# torque. Click on a side → yaw. Click near center → mostly linear, little spin.
-# No randomness anywhere.
-func _toss(impulse: Vector3):
+# The launch implied by a pull vector: {dir, speed, power}.
+#
+# Static and pure on purpose: the throw, the HUD's power meter and the test
+# suite all read the SAME numbers, so the meter can never disagree with the
+# die. dir is the pull reversed (XZ, normalized); speed is lerped from the
+# pull's length against max_pull; power is the normalized charge (0..1).
+static func compute_launch(
+	pull: Vector3, max_pull: float, min_speed: float, max_speed: float
+) -> Dictionary:
+	var power := clampf(pull.length() / maxf(max_pull, 0.001), 0.0, 1.0)
+	var dir := Vector3(-pull.x, 0.0, -pull.z)
+	dir = dir.normalized() if dir.length() > 0.001 else Vector3.ZERO
+	var speed := lerpf(min_speed, max_speed, power)
+	return {"dir": dir, "speed": speed, "power": power}
+
+
+# The pull vector of the drag in progress, XZ only: how far the die has been
+# drawn back from where it was grabbed. Only meaningful while _dragging.
+func _current_pull() -> Vector3:
+	if not _dragging:
+		return Vector3.ZERO
+	var mouse_world: Vector3 = _screen_to_drag_plane(get_viewport().get_mouse_position())
+	var die_xz := Vector3(
+		mouse_world.x - _grab_offset.x,
+		0.0,
+		mouse_world.z - _grab_offset.z
+	)
+	return Vector3(
+		die_xz.x - _drag_anchor.x,
+		0.0,
+		die_xz.z - _drag_anchor.z
+	)
+
+
+# Release a slingshot throw.
+#
+# Velocities are set directly rather than through apply_impulse so the throw
+# is mass-independent: the power meter stays honest (half a pull is half the
+# speed, always) and the inspector numbers mean what they say. Tumble is
+# end-over-end along the throw — the axis on the table plane perpendicular
+# to the launch direction, the natural flip of a die thrown flat out — and
+# it scales with power so a hard throw visibly tumbles harder. No randomness
+# anywhere: the same pull is always the same throw.
+func _launch(pull: Vector3) -> void:
+	var launch := compute_launch(pull, pull_max, launch_min_speed, launch_max_speed)
+	var dir: Vector3 = launch["dir"]
+	var power: float = launch["power"]
+	var speed: float = launch["speed"]
 	_debug_roll = false
 	freeze = false
-	# Wake the body so the new impulse actually takes effect. Without this,
-	# `sleeping` carries over from the previous settle and the next-frame
-	# settle check fires immediately, double-counting the previous score.
+	# Wake the body so the velocities take effect. Without this, `sleeping`
+	# carries over from the previous settle and the next-frame settle check
+	# fires immediately, double-counting the previous score.
 	sleeping = false
 	_emitted_for_current_roll = false  # arm the signal for this new toss
 	_reset_chain()  # a fresh toss starts a fresh explosion chain
-	apply_impulse(impulse, _grab_offset)
+
+	linear_velocity = dir * speed + Vector3.UP * launch_lift
+	if dir != Vector3.ZERO:
+		var tumble_axis := Vector3.UP.cross(dir).normalized()
+		var spin := lerpf(launch_spin_min, launch_spin_max, power)
+		angular_velocity = tumble_axis * spin
+	else:
+		angular_velocity = Vector3.ZERO
 
 
-# Inventory throw path. Replaces _toss for inventory-origin drags because
-# _grab_offset = Vector3.ZERO would give us a pure-linear apply_impulse (zero
-# torque) and the die would slide instead of tumble. Instead, set linear +
-# angular velocity directly:
-#   - linear: drag_velocity * toss_strength + upward lift. The lift ensures
-#     the die pops off the drag plane and has air time; without it the die
-#     never gets above drag_height.
-#   - angular: perpendicular to drag in XZ, scaled by drag speed and capped.
-#     Spin perpendicular to throw direction = end-over-end tumble, which is
-#     what makes a tossed die feel like a tossed die.
-# Drop-in-place (tiny drag): lift is still added; tumble defaults to a forward
-# flip around +X so the die pitches toward the camera and gives some visual
-# motion. Both paths are fully deterministic — no randomness anywhere.
-func _toss_inventory(drag_velocity: Vector3) -> void:
+# Drop in place, inventory path: the die falls off the drag plane with lift
+# and a tumble. A tap has no pull to source variation from, so the axis,
+# spin and lift are randomized within tight ranges — otherwise consecutive
+# taps would land on the same face every time (same spin → same rotations
+# in air → same face). Still feels physical.
+func _drop_inventory() -> void:
 	_debug_roll = false
 	freeze = false
 	sleeping = false
 	_emitted_for_current_roll = false
 	_reset_chain()
 
-	var drag_xz := Vector3(drag_velocity.x, 0, drag_velocity.z)
-	var drag_speed := drag_xz.length()
-
-	# Linear motion: scaled drag + lift.
-	linear_velocity = drag_velocity * toss_strength + Vector3.UP * inventory_lift
-
-	# Tumble axis + spin magnitude. If there's a meaningful drag direction,
-	# spin perpendicular to it; otherwise fall back to a default forward flip.
-	var tumble_axis: Vector3
-	var spin: float
-	if drag_speed > 0.01:
-		tumble_axis = Vector3.UP.cross(drag_xz).normalized()
-		spin = clamp(drag_speed * inventory_spin_scale, 0.0, inventory_spin_cap)
-	else:
-		# Drop-in-place (no drag). With no drag there's no user-input source
-		# of variation, so inject subtle randomness across axis / spin / lift
-		# so consecutive taps don't deterministically land on the same face
-		# (the prior fixed-Vector3.RIGHT + fixed-spin + fixed-lift combo
-		# always landed on 5 — same spin → same rotations in air → same
-		# landing face). Tight ranges so the throw still feels physical.
-		var axis_perturbation := Vector3(
-			randf_range(-0.3, 0.3),
-			0.0,
-			randf_range(-0.3, 0.3)
-		)
-		tumble_axis = (Vector3.RIGHT + axis_perturbation).normalized()
-		spin = randf_range(inventory_spin_cap * 0.4, inventory_spin_cap * 0.7)
-		# Small lift variance so flight time varies slightly — different
-		# rotations in air → different landing faces.
-		linear_velocity.y += randf_range(-inventory_lift * 0.15, inventory_lift * 0.15)
+	var axis_perturbation := Vector3(
+		randf_range(-0.3, 0.3),
+		0.0,
+		randf_range(-0.3, 0.3)
+	)
+	var tumble_axis := (Vector3.RIGHT + axis_perturbation).normalized()
+	var spin := randf_range(inventory_spin_cap * 0.4, inventory_spin_cap * 0.7)
+	# Small lift variance so flight time varies slightly — different
+	# rotations in air → different landing faces.
+	linear_velocity = Vector3.UP * (
+		inventory_lift + randf_range(-inventory_lift * 0.15, inventory_lift * 0.15)
+	)
 	angular_velocity = tumble_axis * spin
+
+
+# Drop in place, arena path: a small downward impulse at the grab point.
+# Combined with `grab_offset` via apply_impulse, this produces torque
+# proportional to where you grabbed — a top-corner grab flips the die around
+# a horizontal axis onto a new face; a dead-center grab drops flat.
+func _drop_arena() -> void:
+	_debug_roll = false
+	freeze = false
+	sleeping = false
+	_emitted_for_current_roll = false
+	_reset_chain()
+	apply_impulse(Vector3.DOWN * min_release_force, _grab_offset)
 
 
 func _roll():

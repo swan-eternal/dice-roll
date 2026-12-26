@@ -20,6 +20,7 @@ const DiceShop = preload("res://dice_shop.gd")
 const DiceVariants = preload("res://dice_variants.gd")
 const DiceHands = preload("res://dice_hands.gd")
 const Levels = preload("res://levels.gd")
+const DieScript = preload("res://die.gd")
 
 var _passed: int = 0
 var _failed: int = 0
@@ -38,6 +39,7 @@ func _ready() -> void:
 	_test_hands()
 	_test_vouchers()
 	_test_new_dice()
+	_test_launch()
 	# These two are coroutines (they await a frame to let the scene settle),
 	# so they MUST be awaited — otherwise they run on AFTER the summary
 	# prints and their assertions never make it into the totals.
@@ -647,6 +649,42 @@ func _test_new_dice() -> void:
 ## The full value of one landing: face score, then the landing bonus, then
 ## the blind's rules. This is the same arithmetic the game does when a die
 ## settles, so a test can check a die's worth the way the player sees it.
+# --- 8. The slingshot launch math ---------------------------------------------
+#
+# die.gd's compute_launch() is the one place the pull→throw arithmetic
+# lives: the throw, the HUD's power meter and these assertions all read it,
+# so the meter can never disagree with the die.
+
+func _test_launch() -> void:
+	_section_header("launch")
+	var max_pull := 6.0
+	var min_speed := 10.0
+	var max_speed := 34.0
+
+	# No pull: zero charge, no direction, minimum speed.
+	var rest: Dictionary = DieScript.compute_launch(Vector3.ZERO, max_pull, min_speed, max_speed)
+	_check_close("empty pull is zero power", float(rest["power"]), 0.0)
+	_check_eq("empty pull has no direction", rest["dir"], Vector3.ZERO)
+	_check_close("empty pull is min speed", float(rest["speed"]), min_speed)
+
+	# A pull back launches the opposite way, normalized.
+	var back: Dictionary = DieScript.compute_launch(Vector3(0, 0, 3), max_pull, min_speed, max_speed)
+	_check_eq("pull +Z launches -Z", back["dir"], Vector3(0, 0, -1))
+	_check_close("half-max pull is half power", float(back["power"]), 0.5)
+	_check_close("half-max pull is half speed", float(back["speed"]), 22.0)
+
+	# A diagonal pull reverses to the opposite diagonal, still normalized.
+	var diag: Dictionary = DieScript.compute_launch(Vector3(-2, 0, -2), max_pull, min_speed, max_speed)
+	_check_close("diagonal pull reverses x", float(diag["dir"].x), sqrt(0.5), 0.001)
+	_check_close("diagonal pull reverses z", float(diag["dir"].z), sqrt(0.5), 0.001)
+
+	# An over-max pull clamps at full charge, never past it.
+	var huge: Dictionary = DieScript.compute_launch(Vector3(0, 0, -12), max_pull, min_speed, max_speed)
+	_check_close("long pull clamps to full power", float(huge["power"]), 1.0)
+	_check_close("full power is max speed", float(huge["speed"]), max_speed)
+	_check_eq("pull -Z launches +Z", huge["dir"], Vector3(0, 0, 1))
+
+
 func _landing(variant_id: String, face: int, ctx: Dictionary) -> int:
 	return DiceStats.landing_score(variant_id, face, ctx)["score"]
 
